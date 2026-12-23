@@ -21,6 +21,9 @@ PS> reopen
 Opening 1 session(s) as new tabs in this window.
 ```
 
+Or let it work like a browser: with `sessions auto on`, the first tab of a new Windows
+Terminal offers to restore everything you had open.
+
 Windows only (PowerShell 5.1+ and Windows Terminal). No admin rights, no dependencies.
 
 ## Commands
@@ -33,9 +36,15 @@ Available in PowerShell, cmd and Git Bash.
 | `reopen` | Open every closed session as a new tab in the current Windows Terminal window |
 | `reopen -Pick` | Ask which ones to open (`1 3 5`, Enter = all) |
 | `reopen -NewWindow` | Open them in a new window instead |
+| `reopen -Now` | Start Claude in every tab right away instead of waiting for Enter |
+| `reopen -Last` | Reopen the last session you closed; repeat it for the one before (like Ctrl+Shift+T) |
+| `sessions auto on` | Ask to restore when Windows Terminal starts (`direct` = without asking, `off` = disable) |
 | `reopen -DryRun` | Print the `wt` command without running it |
 | `sessions add <id> [-Name "Topic"]` | Register an older session (its folder is read from the transcript) |
 | `sessions remove <n\|id>` | Drop a session from the list (`n` = number shown by `sessions`) |
+
+When several sessions are opened, each tab waits for you to press Enter before it starts
+Claude, so ten tabs do not mean ten Claude processes at once.
 
 Each tab runs `powershell -NoExit -Command claude --resume <id>`, so when you leave Claude
 you get a shell in that folder, just as if you had started it by hand. Sessions that are
@@ -44,6 +53,15 @@ already running are never opened twice.
 **Names.** A tab is titled with the session's name: whatever you set with `/rename`
 inside Claude Code, or otherwise the title Claude generates. A name given with
 `sessions add -Name` stays until you `/rename` the session.
+
+**Restore on start** (`sessions auto on`, off by default). It adds a marked block to your
+PowerShell profile (a backup is written first). In the first tab of each new Windows Terminal
+it lists the sessions that were in tabs when the previous one went away:
+Enter restores them, `n` skips them (they are offered again next time), `p` lets you pick.
+Older entries that were not open in a tab are left out; `reopen` still opens those. It never
+runs in a terminal started as administrator. Your default Windows Terminal profile must be
+PowerShell. If you also enable Windows Terminal's own "restore window layout", you may get
+duplicate tabs.
 
 **Older sessions.** `claude --resume` without an id shows a searchable picker; a session
 you resume is registered automatically.
@@ -67,7 +85,7 @@ idempotent: it replaces the script and keeps a single copy of each hook).
 Only do this if you trust the repository at that tag; prefer the clone above.
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brucergb/claude-sessions/v1.0.0/install.ps1))) -Ref v1.0.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brucergb/claude-sessions/v1.1.0/install.ps1))) -Ref v1.1.0
 ```
 
 ### What the installer changes
@@ -79,7 +97,8 @@ Everything lives under your user profile; it touches nothing else.
 | Script | `~/.claude/claude-sessions/claude-sessions.ps1` |
 | Commands `sessions`, `reopen` (+ `.cmd`) | `~/.local/bin` (`-BinDir` to change), which is added to your **user** PATH if missing (`-SkipPath` to skip) |
 | Two hooks (`SessionStart`, `SessionEnd`) | `~/.claude/settings.json`, merged with your existing settings and hooks; a timestamped backup `settings.json.bak-<date>` is written first |
-| Session list | `~/.claude/open-sessions.json` (created on first use) |
+| Session list | `~/.claude/open-sessions.json`, `closed-sessions.json` (created on first use) |
+| Only with `sessions auto on` | A marked block in your PowerShell profile; `sessions auto off` or uninstalling removes it |
 
 `~` is `$env:CLAUDE_CONFIG_DIR` instead of `~/.claude` if you have that set.
 
@@ -97,9 +116,14 @@ written first.
 
 - **SessionStart hook:** when a session starts (new, `--resume` or after `/clear`), it is
   added to `open-sessions.json`.
-- **SessionEnd hook:** the session is removed **only** when you leave on purpose (`/exit`,
-  Ctrl+D, `/clear`, logout). A reboot, a shutdown or closing the tab with the X keeps it on
-  the list. That is exactly how it tells "left half-way" sessions apart.
+- **SessionEnd hook:** the session is removed when you leave on purpose (`/exit`, Ctrl+D,
+  `/clear`, logout) or close just its tab. Closing the whole terminal, a shutdown or a reboot
+  keeps it. To tell them apart, a detached check looks 5 seconds later whether the Windows
+  Terminal process that hosted the tab is still running. All windows share one process, so
+  closing one of several windows counts as closing its tabs.
+- Removed sessions go to `~/.claude/closed-sessions.json` (last 25) for `reopen -Last`.
+- **Waiting tabs** have no hook, so closing one is noticed by later commands or session
+  starts. If nothing runs in between, that tab may be offered once more.
 - **Claude Code's own live registry:** Claude Code keeps `~/.claude/sessions/<pid>.json`
   for every running session (id, folder, name). Each command merges it, so sessions that
   were already running before you installed this are picked up too. It is not enough on its
@@ -114,8 +138,8 @@ Only whatever was *running* at that moment (a build, an install) is interrupted.
 
 - **A tab closes or shows an error:** the session was deleted or its folder moved. Run
   `sessions remove <n>` and resume it with `claude --resume`.
-- **A session you closed is still listed:** it was closed with the X or before the hooks
-  existed. Run `sessions remove <n>`.
+- **A session you closed is still listed:** it was not running in a Windows Terminal tab, or
+  it was closed before the hooks existed. Run `sessions remove <n>`.
 - **`sessions` is not recognised:** open a new terminal (PATH changes apply to new ones),
   or check that `~/.local/bin` is on your PATH.
 - **Garbled `●` characters:** your console font lacks them; it is cosmetic.

@@ -187,9 +187,12 @@ function Confirm-Path {
 if ($Uninstall) {
   Write-Host 'Uninstalling claude-sessions...'
   if (Test-Path $settings) { Update-Hooks $false; Write-Host '  hooks removed from settings.json' }
+  if (Test-Path $scriptPath) { & powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath auto off }
   Remove-Shims; Write-Host "  shims removed from $BinDir"
   if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force; Write-Host "  removed $installDir" }
   $reg = Join-Path $claudeDir 'open-sessions.json'
+  $closedLog = Join-Path $claudeDir 'closed-sessions.json'
+  if ($Purge -and (Test-Path $closedLog)) { Remove-Item $closedLog }
   if ($Purge -and (Test-Path $reg)) { Remove-Item $reg; Write-Host '  session list deleted' }
   elseif (Test-Path $reg) { Write-Host "  kept the session list: $reg (use -Purge to delete it)" }
   Write-Host 'Done.'
@@ -220,4 +223,5 @@ Write-Host "  hooks: SessionStart + SessionEnd in $settings"
 Write-Host ''
 Write-Host 'Done. Sessions you open from now on are tracked automatically.'
 Write-Host "Sessions that are already running are picked up the first time you run 'sessions'."
+Write-Host "To restore them when Windows Terminal starts, like a browser: sessions auto on"
 Write-Host "Try: sessions    |    reopen -DryRun"

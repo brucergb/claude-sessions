@@ -12,12 +12,19 @@
                                    each, in the current Windows Terminal window
     reopen -Pick                   choose which ones to open
     reopen -NewWindow              open them in a new window instead
+    reopen -Now                    start Claude in every tab right away (by default, when there
+                                   are several, each tab waits for Enter)
+    reopen -Last                   reopen the last session you closed (repeat for the previous)
+    sessions auto on|direct|off    offer to restore (on), or restore without asking (direct),
+                                   when Windows Terminal starts
     reopen -DryRun                 print the 'wt' command instead of running it
 
   How the list is kept (registry: <claude dir>/open-sessions.json):
     - SessionStart hook (hook-start): adds the session (also on --resume and /clear).
-    - SessionEnd hook (hook-end): removes it ONLY on a deliberate exit (/exit, Ctrl+D, /clear,
-      logout). A reboot, shutdown or closing the tab keeps it: that is the point.
+    - SessionEnd hook (hook-end): removes it on a deliberate exit (/exit, Ctrl+D, /clear,
+      logout), or when its tab was closed while the terminal stayed open. Closing the whole
+      terminal, a shutdown or a reboot keeps it: that is the point.
+    - Removed sessions go to <claude dir>/closed-sessions.json (last 25) for 'reopen -Last'.
     - Every run also merges Claude Code's own live registry (<claude dir>/sessions/<pid>.json)
       to pick up running sessions and their names.
 
@@ -29,6 +36,8 @@ param(
   [string]$Name,
   [switch]$Pick,
   [switch]$NewWindow,
+  [switch]$Now,
+  [switch]$Last,
   [switch]$DryRun
 )
 
@@ -37,33 +46,45 @@ $ErrorActionPreference = 'Stop'
 
 $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
 $registry  = Join-Path $claudeDir 'open-sessions.json'
+$closedLog = Join-Path $claudeDir 'closed-sessions.json'
+$autoFile  = Join-Path $claudeDir 'claude-sessions\auto.txt'       # 'on' or 'direct'
+$seenFile  = Join-Path $claudeDir 'claude-sessions\terminals.txt'  # terminals already offered a restore
 $liveDir   = Join-Path $claudeDir 'sessions'
 $markOpen   = [string][char]0x25CF   # filled circle
 $markClosed = [string][char]0x25CB   # empty circle
 
 # ---------- registry I/O ----------
 
-function Read-Registry {
-  if (-not (Test-Path $registry)) { return @() }
-  $txt = [IO.File]::ReadAllText($registry, [Text.Encoding]::UTF8)
+# The file may be in use for an instant (another session's hook, antivirus)
+function Invoke-Retry([scriptblock]$Body) {
+  for ($n = 1; ; $n++) {
+    try { return & $Body } catch { if ($n -ge 40) { throw }; Start-Sleep -Milliseconds 50 }
+  }
+}
+
+function Read-Registry($path = $registry) {
+  if (-not (Test-Path $path)) { return @() }
+  $txt = Invoke-Retry { [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) }
   if ([string]::IsNullOrWhiteSpace($txt)) { return @() }
   # ForEach-Object unrolls the array (PS 5.1 returns JSON arrays as a single object)
   return @($txt | ConvertFrom-Json | ForEach-Object { $_ })
 }
 
-function Save-Registry($items) {
+function Save-Registry($items, $path = $registry) {
   # One object per line, serialized one by one: PS 5.1 ConvertTo-Json mangles some arrays.
   $rows = foreach ($i in @($items)) {
     if ($i) {
-      [pscustomobject]@{ id = $i.id; cwd = $i.cwd; name = $i.name; pinned = [bool]$i.pinned; since = $i.since } |
+      [pscustomobject]@{ id = $i.id; cwd = $i.cwd; name = $i.name; pinned = [bool]$i.pinned; since = $i.since
+        term = $i.term; idle = [bool]$i.idle; gone = $i.gone } |
         ConvertTo-Json -Compress
     }
   }
   $json = "[`n  " + (@($rows) -join ",`n  ") + "`n]`n"
   if (-not (Test-Path $claudeDir)) { New-Item -ItemType Directory -Path $claudeDir | Out-Null }
-  $tmp = "$registry.tmp"
+  $tmp = "$path.tmp"
   [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding $false))
-  Move-Item $tmp $registry -Force
+  # Atomic: Move-Item -Force deletes the old file first, so a power cut could lose the list
+  Invoke-Retry { if (Test-Path $path) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) } }
 }
 
 function Invoke-Locked([scriptblock]$Body) {
@@ -73,7 +94,58 @@ function Invoke-Locked([scriptblock]$Body) {
 }
 
 function New-Entry($id, $cwd, $name, [bool]$pinned) {
-  [pscustomobject]@{ id = $id; cwd = $cwd; name = $name; pinned = $pinned; since = (Get-Date).ToString('s') }
+  [pscustomobject]@{
+    id = $id; cwd = $cwd; name = $name; pinned = $pinned; since = (Get-Date).ToString('s')
+    term = $null    # Windows Terminal process that hosts it ('pid:starttime'); null = not in a tab
+    idle = $false   # reopened as a waiting tab, Claude not started yet
+    gone = $null    # when it was first seen missing while its terminal was still alive
+  }
+}
+
+# Drop a session from the list, remembering it for 'reopen -Last'. Call inside Invoke-Locked.
+function Add-Closed($entry) {
+  if (-not (Find-Transcript $entry.cwd $entry.id)) { return }   # nothing to resume
+  if (-not $entry.name) { $entry.name = Get-TranscriptTitle (Find-Transcript $entry.cwd $entry.id) }
+  $rest = @(Read-Registry $closedLog | Where-Object { $_.id -ne $entry.id })
+  Save-Registry (@($entry) + $rest | Select-Object -First 25) $closedLog
+}
+
+# ---------- terminal detection ----------
+
+# All processes by pid, or an empty table if WMI is unavailable.
+function Get-ProcessTable {
+  $h = @{}
+  try {
+    foreach ($p in Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine) { $h[[int]$p.ProcessId] = $p }
+  } catch { }
+  return $h
+}
+
+function Get-TermKey([int]$processId) {
+  try { return '{0}:{1}' -f $processId, (Get-Process -Id $processId -ErrorAction Stop).StartTime.ToFileTimeUtc() } catch { return $null }
+}
+
+# The Windows Terminal process above a given one, as 'pid:starttime' (the start time guards
+# against pid reuse). $null when it does not run in a tab (desktop app, remote control...).
+function Get-HostTerminal([int]$processId, $table) {
+  $p = $table[$processId]
+  for ($n = 0; $p -and $n -lt 20; $n++) {
+    if ($p.Name -eq 'WindowsTerminal.exe') { return Get-TermKey $p.ProcessId }
+    $parent = $table[[int]$p.ParentProcessId]
+    if ($parent -and $parent.CreationDate -gt $p.CreationDate) { return $null }   # reused pid
+    $p = $parent
+  }
+  return $null
+}
+
+function Test-TermAlive($key) {
+  if (-not $key) { return $false }
+  return (Get-TermKey ([int]($key -split ':')[0])) -eq $key
+}
+
+function Test-ShuttingDown {
+  $t = Add-Type -PassThru -Namespace ClaudeSessions -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);'
+  return $t::GetSystemMetrics(0x2000) -ne 0
 }
 
 # ---------- Claude Code data ----------
@@ -122,9 +194,17 @@ function Get-TranscriptTitle($path) {
 # Merge running sessions into the registry and refresh names.
 # Name rule: a pinned name (set with 'add -Name') is only replaced by a /rename;
 # otherwise the registry follows whatever Claude currently calls the session.
+# Also keeps track of tabs: a session that has been missing for a while although its terminal
+# is still running had its tab closed, so it leaves the list. Call inside Invoke-Locked.
 function Sync-Registry($items, $live) {
+  $table = Get-ProcessTable
   $byId = [ordered]@{}
-  foreach ($i in $items) { $byId[$i.id] = $i }
+  foreach ($i in $items) {
+    foreach ($f in 'term', 'idle', 'gone') {   # entries written by v1.0
+      if (-not $i.PSObject.Properties[$f]) { $i | Add-Member -NotePropertyName $f -NotePropertyValue $null }
+    }
+    $byId[$i.id] = $i
+  }
   foreach ($v in $live.Values) {
     if (-not $byId.Contains($v.sessionId)) {
       $byId[$v.sessionId] = New-Entry $v.sessionId $v.cwd $v.name $false
@@ -135,6 +215,24 @@ function Sync-Registry($items, $live) {
     if ($v.name) {
       if ($v.nameSource -eq 'user') { $e.name = $v.name; $e.pinned = $false }
       elseif (-not $e.pinned) { $e.name = $v.name }
+    }
+  }
+  foreach ($i in @($byId.Values)) {
+    $hostPid = $null
+    if ($live.ContainsKey($i.id)) { $hostPid = $live[$i.id].pid; $i.idle = $false }
+    elseif ($i.idle) {
+      $w = $table.Values | Where-Object { $_.Name -eq 'powershell.exe' -and "$($_.CommandLine)".Contains("claude --resume $($i.id)") } | Select-Object -First 1
+      if ($w) { $hostPid = $w.ProcessId }
+    }
+    if ($hostPid) {
+      $i.gone = $null
+      # Keep the old value if the terminal is already dead: the session is on its way out too
+      $t = Get-HostTerminal $hostPid $table
+      if ($t -or (Test-TermAlive $i.term)) { $i.term = $t }
+    } elseif (Test-TermAlive $i.term) {
+      $now = Get-Date
+      if (-not $i.gone) { $i.gone = $now.ToString('s') }   # maybe the terminal is closing right now
+      elseif (($now - [datetime]$i.gone).TotalSeconds -ge 10) { Add-Closed $i; $byId.Remove($i.id) }
     }
   }
   # Closed sessions without a name: read it from the transcript once (then it is stored)
@@ -173,6 +271,96 @@ function Read-HookInput {
   return $raw | ConvertFrom-Json
 }
 
+# ---------- reopening ----------
+
+# One 'wt' call, one tab per session. Each tab runs PowerShell -NoExit so that leaving
+# Claude drops you in a shell in that folder, as if you had started it by hand.
+function Open-Tabs($entries) {
+  $wait = -not $Now -and $entries.Count -gt 1
+  $tabs = foreach ($i in $entries) {
+    $title = $(if ($i.name) { $i.name } else { $i.id.Substring(0, 8) }) -replace '[";]', "'"
+    # '\;' is a literal ';' for wt
+    $prompt = if ($wait) { "[void](Read-Host 'Press Enter to resume this session')\; " } else { '' }
+    'new-tab --title "{0}" --suppressApplicationTitle -d "{1}" powershell -NoLogo -NoExit -Command {2}claude --resume {3}' -f $title, $i.cwd, $prompt, $i.id
+  }
+  $window = if ($NewWindow) { 'new' } else { '0' }   # 0 = current (most recently used) window
+  $wtArgs = "-w $window " + ($tabs -join ' ; ')
+  if ($DryRun) { Write-Host "wt $wtArgs"; return }
+  # An unpackaged (portable) terminal brings its own wt.exe; 'wt' would be a different terminal
+  $wt = 'wt'; $term = Get-HostTerminal $PID (Get-ProcessTable)
+  if ($term) {
+    $exe = (Get-Process -Id ([int]($term -split ':')[0])).Path
+    if ($exe -and $exe -notlike '*\WindowsApps\*') { $own = Join-Path (Split-Path $exe) 'wt.exe'; if (Test-Path $own) { $wt = $own } }
+  }
+  if (-not (Get-Command $wt -ErrorAction SilentlyContinue)) { throw 'Windows Terminal (wt.exe) was not found.' }
+  Invoke-Locked {
+    $ids = @($entries | ForEach-Object { $_.id })
+    $items = @(Read-Registry | Where-Object { $_.id -notin $ids -or -not $Last })
+    if ($Last) { $items += $entries }
+    foreach ($i in $items) { if ($i.id -in $ids) { $i.idle = $true; $i.gone = $null; $i.term = $term } }
+    Save-Registry $items
+    if ($Last) { Save-Registry @(Read-Registry $closedLog | Where-Object { $_.id -notin $ids }) $closedLog }
+  }
+  Start-Process $wt -ArgumentList $wtArgs
+  $where = if ($NewWindow) { 'a new window' } else { 'this window' }
+  Write-Host ('Opening {0} session(s) as new tabs in {1}.' -f $entries.Count, $where)
+}
+
+function Select-Entries($entries) {
+  Show-List $entries @{}
+  $answer = Read-Host 'Numbers to open (Enter = all)'
+  if (-not $answer.Trim()) { return $entries }
+  $nums = $answer -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ }
+  for ($k = 0; $k -lt $entries.Count; $k++) { if (($k + 1) -in $nums) { $entries[$k] } }
+}
+
+# ---------- PowerShell profile (sessions auto) ----------
+
+$profileBlock = @'
+# >>> claude-sessions >>>
+# Offer to reopen Claude Code sessions in the first tab of a new Windows Terminal.
+# Managed by 'sessions auto on|direct|off'.
+if ($env:WT_SESSION -and -not $env:CLAUDECODE -and [Environment]::CommandLine -notmatch '\s[-/](c|f|ec|en|noni)' -and (Test-Path '@AUTO@')) {
+  $csSeen = @(Get-Content '@SEEN@' -ErrorAction SilentlyContinue)
+  foreach ($csTerm in Get-Process WindowsTerminal -ErrorAction SilentlyContinue) {
+    if ($csTerm.StartTime -and ('{0}:{1}' -f $csTerm.Id, $csTerm.StartTime.ToFileTimeUtc()) -notin $csSeen) {
+      powershell -NoProfile -ExecutionPolicy Bypass -File '@SCRIPT@' auto-restore
+      break
+    }
+  }
+  Remove-Variable csSeen, csTerm -ErrorAction SilentlyContinue
+}
+# <<< claude-sessions <<<
+'@
+
+# Add ($add) or remove our block. Bytes are kept as they are (Latin-1 round trip), so the
+# encoding of the rest of the profile does not matter.
+function Update-Profile([bool]$add) {
+  $docs = Split-Path (Split-Path $PROFILE)
+  $files = @($PROFILE)
+  $core = Join-Path $docs 'PowerShell\Microsoft.PowerShell_profile.ps1'
+  if ((Test-Path $core) -or (Get-Command pwsh -ErrorAction SilentlyContinue)) { $files += $core }
+  $latin1 = [Text.Encoding]::GetEncoding(28591)
+  foreach ($f in $files) {
+    $old = if (Test-Path $f) { $latin1.GetString([IO.File]::ReadAllBytes($f)) } else { '' }
+    if ($old.Contains([string][char]0)) { Write-Warning "$f is UTF-16: skipped. Save it as UTF-8 and try again."; continue }
+    $new = [regex]::Replace($old, '(\r?\n)?# >>> claude-sessions >>>[\s\S]*?# <<< claude-sessions <<<\r?\n?', '')
+    if ($add) {
+      $q = { param($x) $x -replace "'", "''" }
+      $block = $profileBlock.Replace('@AUTO@', (& $q $autoFile)).Replace('@SEEN@', (& $q $seenFile)).Replace('@SCRIPT@', (& $q $PSCommandPath))
+      # non-ASCII paths: match the encoding of the file (new files get a UTF-8 BOM)
+      if (-not $new) { $new = $latin1.GetString([byte[]](0xEF, 0xBB, 0xBF)) }
+      $enc = if ($new.StartsWith($latin1.GetString([byte[]](0xEF, 0xBB, 0xBF)))) { [Text.Encoding]::UTF8 } else { [Text.Encoding]::Default }
+      $new += "`r`n" + $latin1.GetString($enc.GetBytes(($block -replace '\r?\n', "`r`n"))) + "`r`n"
+    }
+    if ($new -ceq $old) { continue }
+    if ($old) { Copy-Item $f "$f.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
+    else { New-Item -ItemType Directory -Path (Split-Path $f) -Force | Out-Null }
+    [IO.File]::WriteAllBytes($f, $latin1.GetBytes($new))
+    Write-Host "  updated $f"
+  }
+}
+
 # ---------- commands ----------
 
 switch ($Command) {
@@ -185,7 +373,14 @@ switch ($Command) {
       if (-not ($items | Where-Object { $_.id -eq $in.session_id })) {
         $items += New-Entry $in.session_id $in.cwd $null $false
       }
-      Save-Registry (Sync-Registry $items (Get-LiveSessions))
+      $items = Sync-Registry $items (Get-LiveSessions)
+      $term = Get-HostTerminal $PID (Get-ProcessTable)   # its live file may not exist yet
+      foreach ($i in $items) { if ($i.id -eq $in.session_id) { $i.idle = $false; $i.gone = $null; $i.term = $term } }
+      Save-Registry $items
+      $closed = @(Read-Registry $closedLog)
+      if ($closed | Where-Object { $_.id -eq $in.session_id }) {
+        Save-Registry @($closed | Where-Object { $_.id -ne $in.session_id }) $closedLog
+      }
     }
   }
 
@@ -193,7 +388,82 @@ switch ($Command) {
     $in = Read-HookInput
     if (-not $in -or -not $in.session_id) { return }
     if ($in.reason -in @('prompt_input_exit', 'clear', 'logout')) {
-      Invoke-Locked { Save-Registry @(Read-Registry | Where-Object { $_.id -ne $in.session_id }) }
+      Invoke-Locked {
+        $items = @(Read-Registry)
+        $items | Where-Object { $_.id -eq $in.session_id } | ForEach-Object { Add-Closed $_ }
+        Save-Registry @($items | Where-Object { $_.id -ne $in.session_id })
+      }
+    } else {
+      # Tab closed, or the whole terminal? Only time tells. Decide in a detached process so
+      # that Claude is not kept waiting.
+      Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" settle $($in.session_id)"
+    }
+  }
+
+  'settle' {
+    $entry = Read-Registry | Where-Object { $_.id -eq $Target }
+    if (-not $entry -or -not $entry.term) { return }
+    Start-Sleep 5
+    if (-not (Test-TermAlive $entry.term) -or (Test-ShuttingDown)) { return }
+    if ((Get-LiveSessions).ContainsKey($Target)) { return }   # resumed meanwhile
+    Invoke-Locked {
+      $items = @(Read-Registry)
+      $e = $items | Where-Object { $_.id -eq $Target -and $_.term -eq $entry.term -and -not $_.idle }
+      if ($e) { Add-Closed $e; Save-Registry @($items | Where-Object { $_.id -ne $Target }) }
+    }
+  }
+
+  'auto-restore' {
+    $mode = if (Test-Path $autoFile) { ([IO.File]::ReadAllText($autoFile)).Trim() } else { 'off' }
+    if ($mode -notin 'on', 'direct') { return }
+    $first = Invoke-Locked {
+      $seen = @(if (Test-Path $seenFile) { Get-Content $seenFile })
+      $mine = Get-HostTerminal $PID (Get-ProcessTable)
+      $all = @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue | ForEach-Object { Get-TermKey $_.Id } | Where-Object { $_ })
+      Set-Content $seenFile $all
+      $mine -and $mine -notin $seen
+    }
+    if (-not $first) { return }
+    # Never resume sessions as administrator without being asked to
+    $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return }
+
+    # Only sessions whose terminal is gone. If it was closed a moment ago, let them finish.
+    for ($n = 0; $n -lt 12; $n++) {
+      $r = Update-Registry
+      $lost = @($r.items | Where-Object { $_.term -and -not (Test-TermAlive $_.term) -and (Find-Transcript $_.cwd $_.id) })
+      if (-not ($lost | Where-Object { $r.live.ContainsKey($_.id) })) { break }
+      Start-Sleep -Milliseconds 400
+    }
+    $lost = @($lost | Where-Object { -not $r.live.ContainsKey($_.id) })
+    if (-not $lost.Count) { return }
+    if ($mode -eq 'on') {
+      foreach ($i in $lost) { Write-Host "  $markClosed $(if ($i.name) { $i.name } else { $i.id })" }
+      $answer = (Read-Host "Restore $($lost.Count) Claude session(s)? [Enter = yes, n = no, p = pick]").Trim()
+      if ($answer -match '^p') { $lost = @(Select-Entries $lost) }
+      elseif ($answer -and $answer -notmatch '^[ys]') { Write-Host "Skipped. 'reopen' opens them later."; return }
+    }
+    if ($lost.Count) { Open-Tabs $lost }
+  }
+
+  'auto' {
+    switch ($Target) {
+      { $_ -in 'on', 'direct' } {
+        New-Item -ItemType Directory -Path (Split-Path $autoFile) -Force | Out-Null
+        # Terminals that are already open are not new: do not ask in their next tab
+        Set-Content $seenFile @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue | ForEach-Object { Get-TermKey $_.Id })
+        Set-Content $autoFile $Target
+        Update-Profile $true
+        [void](Update-Registry)   # record which terminal hosts each running session
+        Write-Host "Auto-restore: $Target. It runs the next time Windows Terminal starts."
+      }
+      'off' {
+        if (Test-Path $autoFile) { Remove-Item $autoFile }
+        Update-Profile $false
+        Write-Host 'Auto-restore: off.'
+      }
+      '' { Write-Host "Auto-restore: $(if (Test-Path $autoFile) { (Get-Content $autoFile) } else { 'off' })" }
+      default { throw 'Usage: sessions auto [on|direct|off]' }
     }
   }
 
@@ -235,39 +505,25 @@ switch ($Command) {
   }
 
   'reopen' {
+    if ($Target) { throw "Unknown argument '$Target'. Usage: reopen [-Pick] [-Last] [-Now] [-NewWindow] [-DryRun]" }
     $r = Update-Registry
+    if ($Last) {
+      $e = Read-Registry $closedLog | Where-Object { -not $r.live.ContainsKey($_.id) -and (Find-Transcript $_.cwd $_.id) } | Select-Object -First 1
+      if (-not $e) { Write-Host 'No recently closed sessions.'; return }
+      Open-Tabs @($e)
+      return
+    }
     $candidates = @()
     foreach ($i in $r.items) {
       if ($r.live.ContainsKey($i.id)) { continue }          # already running
+      if ($i.idle -and -not $i.gone -and (Test-TermAlive $i.term)) { continue }   # waiting for Enter in its tab
       if (-not (Find-Transcript $i.cwd $i.id)) { continue }  # transcript deleted
       $candidates += $i
     }
     if (-not $candidates.Count) { Write-Host 'Nothing to reopen: every registered session is already open.'; return }
-
-    if ($Pick) {
-      Show-List $candidates @{}
-      $answer = Read-Host 'Numbers to open (Enter = all)'
-      if ($answer.Trim()) {
-        $nums = $answer -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ }
-        $candidates = @(for ($k = 0; $k -lt $candidates.Count; $k++) { if (($k + 1) -in $nums) { $candidates[$k] } })
-      }
-      if (-not $candidates.Count) { return }
-    }
-
-    # One 'wt' call, one tab per session. Each tab runs PowerShell -NoExit so that leaving
-    # Claude drops you in a shell in that folder, as if you had started it by hand.
-    $tabs = foreach ($i in $candidates) {
-      $title = $(if ($i.name) { $i.name } else { $i.id.Substring(0, 8) }) -replace '[";]', "'"
-      'new-tab --title "{0}" --suppressApplicationTitle -d "{1}" powershell -NoLogo -NoExit -Command claude --resume {2}' -f $title, $i.cwd, $i.id
-    }
-    $window = if ($NewWindow) { 'new' } else { '0' }   # 0 = current (most recently used) window
-    $wtArgs = "-w $window " + ($tabs -join ' ; ')
-    if ($DryRun) { Write-Host "wt $wtArgs"; return }
-    if (-not (Get-Command wt -ErrorAction SilentlyContinue)) { throw 'Windows Terminal (wt.exe) was not found.' }
-    Start-Process wt -ArgumentList $wtArgs
-    $where = if ($NewWindow) { 'a new window' } else { 'this window' }
-    Write-Host ('Opening {0} session(s) as new tabs in {1}.' -f $candidates.Count, $where)
+    if ($Pick) { $candidates = @(Select-Entries $candidates) }
+    if ($candidates.Count) { Open-Tabs $candidates }
   }
 
-  default { throw "Unknown command '$Command'. Use: list, add, remove, reopen." }
+  default { throw "Unknown command '$Command'. Use: list, add, remove, reopen, auto." }
 }
