@@ -166,6 +166,9 @@ function Get-LiveSessions {
       $j = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8) | ConvertFrom-Json
       if (-not $j.sessionId -or -not $j.pid) { continue }
       if (-not (Get-Process -Id $j.pid -ErrorAction SilentlyContinue)) { continue }
+      # The same session can run twice: in a tab and in the background (Remote Control,
+      # entrypoint 'sdk-cli'). The one in the tab counts.
+      if ($h.ContainsKey($j.sessionId) -and $j.entrypoint -like 'sdk*') { continue }
       $h[$j.sessionId] = $j
     } catch { }
   }
@@ -382,6 +385,13 @@ function Show-Message($text) {
   if ($Target -notlike 'claude-sessions:*') { Write-Host $text; return }
   Add-Type -AssemblyName System.Windows.Forms
   [void][Windows.Forms.MessageBox]::Show($text, 'claude-sessions')
+}
+
+# Yes/no question for links; from a console it only warns and goes on
+function Confirm-Message($text) {
+  if ($Target -notlike 'claude-sessions:*') { Write-Host $text; return $true }
+  Add-Type -AssemblyName System.Windows.Forms
+  return [Windows.Forms.MessageBox]::Show("$text`n`nOpen it in a tab?", 'claude-sessions', 'YesNo', 'Question') -eq 'Yes'
 }
 
 function Get-TranscriptCwd($path) {
@@ -614,7 +624,11 @@ switch ($Command) {
     $r = Update-Registry
     $e = $r.items | Where-Object { $_.id -eq $id } | Select-Object -First 1
     $waiting = $e -and $e.idle -and -not $e.gone -and (Test-TermAlive $e.term)
-    if ($r.live.ContainsKey($id) -or $waiting) {
+    $live = $r.live[$id]
+    if ($live -and -not (Get-HostTerminal $live.pid (Get-ProcessTable))) {
+      # Running, but there is no tab to show (started from the phone, another terminal app...)
+      if (-not (Confirm-Message "'$($e.name)' is also running outside Windows Terminal, for example from your phone (Remote Control). Do not continue it in both places: the conversation would get mixed up.")) { return }
+    } elseif ($live -or $waiting) {
       # A pinned name can differ from the title Claude gives its tab
       $f = Find-Transcript $e.cwd $id
       if (-not (Show-Tab $e.name) -and -not ($f -and (Show-Tab (Get-TranscriptTitle $f)))) { Show-Message "This session is already open:`n$($e.name)" }

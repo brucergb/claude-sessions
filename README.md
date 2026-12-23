@@ -72,7 +72,9 @@ session in your to-do list, for example an Obsidian vault, as a Markdown task wi
 - [ ] Billing API: write the migration [▶ Resume](claude-sessions://open/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0)
 ```
 
-- Clicking the link opens that session in a tab, or brings its tab to the front.
+- Clicking the link opens that session in a tab, or brings its tab to the front. If it is
+  running without a tab (for example, started from your phone with Remote Control), it asks
+  before opening it here too.
 - `sessions` marks the sessions that have an open task with `[task]`.
 - When every task that links to a session is finished (`[x]`) or cancelled (`[-]`), the next
   `sessions` or `reopen` drops it from the list, unless it is running. The conversation is
@@ -102,7 +104,7 @@ idempotent: it replaces the script and keeps a single copy of each hook).
 Only do this if you trust the repository at that tag; prefer the clone above.
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brucergb/claude-sessions/v1.2.0/install.ps1))) -Ref v1.2.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brucergb/claude-sessions/v1.2.1/install.ps1))) -Ref v1.2.1
 ```
 
 ### What the installer changes
