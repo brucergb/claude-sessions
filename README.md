@@ -40,6 +40,8 @@ Available in PowerShell, cmd and Git Bash.
 | `reopen -Last` | Reopen the last session you closed; repeat it for the one before (like Ctrl+Shift+T) |
 | `sessions auto on` | Ask to restore when Windows Terminal starts (`direct` = without asking, `off` = disable) |
 | `reopen -DryRun` | Print the `wt` command without running it |
+| `sessions tasks <folder>` | Follow the tasks in your Markdown notes that link to sessions (`off` = disable); see below |
+| `sessions open <id>` | Open one session, or bring its tab to the front if it is already open |
 | `sessions add <id> [-Name "Topic"]` | Register an older session (its folder is read from the transcript) |
 | `sessions remove <n\|id>` | Drop a session from the list (`n` = number shown by `sessions`) |
 
@@ -63,6 +65,21 @@ runs in a terminal started as administrator. Your default Windows Terminal profi
 PowerShell. If you also enable Windows Terminal's own "restore window layout", you may get
 duplicate tabs.
 
+**Tasks in your notes** (`sessions tasks <folder>`, off by default). Keep the follow-up of a
+session in your to-do list, for example an Obsidian vault, as a Markdown task with a link:
+
+```markdown
+- [ ] Billing API: write the migration [▶ Resume](claude-sessions://open/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0)
+```
+
+- Clicking the link opens that session in a tab, or brings its tab to the front.
+- `sessions` marks the sessions that have an open task with `[task]`.
+- When every task that links to a session is finished (`[x]`) or cancelled (`[-]`), the next
+  `sessions` or `reopen` drops it from the list, unless it is running. The conversation is
+  not deleted, and `reopen -Last` or the link still open it.
+
+The notes are only read, never changed.
+
 **Older sessions.** `claude --resume` without an id shows a searchable picker; a session
 you resume is registered automatically.
 
@@ -85,7 +102,7 @@ idempotent: it replaces the script and keeps a single copy of each hook).
 Only do this if you trust the repository at that tag; prefer the clone above.
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brucergb/claude-sessions/v1.1.0/install.ps1))) -Ref v1.1.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/brucergb/claude-sessions/v1.2.0/install.ps1))) -Ref v1.2.0
 ```
 
 ### What the installer changes
@@ -97,10 +114,23 @@ Everything lives under your user profile; it touches nothing else.
 | Script | `~/.claude/claude-sessions/claude-sessions.ps1` |
 | Commands `sessions`, `reopen` (+ `.cmd`) | `~/.local/bin` (`-BinDir` to change), which is added to your **user** PATH if missing (`-SkipPath` to skip) |
 | Two hooks (`SessionStart`, `SessionEnd`) | `~/.claude/settings.json`, merged with your existing settings and hooks; a timestamped backup `settings.json.bak-<date>` is written first |
+| `claude-sessions://` links | `HKCU\Software\Classes\claude-sessions` (`-SkipLinks` to skip). They accept a session id and nothing else |
 | Session list | `~/.claude/open-sessions.json`, `closed-sessions.json` (created on first use) |
 | Only with `sessions auto on` | A marked block in your PowerShell profile; `sessions auto off` or uninstalling removes it |
 
 `~` is `$env:CLAUDE_CONFIG_DIR` instead of `~/.claude` if you have that set.
+
+### Keep conversations for longer
+
+Claude Code **deletes conversations that have not been used for 30 days**, even if they are
+listed here (the list only stores their id). To keep them for a year, add this to
+`~/.claude/settings.json`:
+
+```json
+"cleanupPeriodDays": 365
+```
+
+The installer reminds you if it is not set, but does not change it.
 
 ### Uninstall
 
@@ -131,7 +161,8 @@ written first.
 - Names of closed sessions come from their transcript
   (`~/.claude/projects/<folder>/<id>.jsonl`: the last `custom-title`, otherwise `ai-title`).
 
-Reboots lose nothing on Claude's side: transcripts are written as the conversation goes.
+Reboots lose nothing on Claude's side: transcripts are written as the conversation goes
+(but see [Keep conversations for longer](#keep-conversations-for-longer)).
 Only whatever was *running* at that moment (a build, an install) is interrupted.
 
 ## Troubleshooting

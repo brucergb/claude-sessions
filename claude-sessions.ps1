@@ -18,6 +18,10 @@
     sessions auto on|direct|off    offer to restore (on), or restore without asking (direct),
                                    when Windows Terminal starts
     reopen -DryRun                 print the 'wt' command instead of running it
+    sessions tasks <folder>|off    folder of Markdown notes (e.g. an Obsidian vault) with tasks
+                                   that link to sessions; finishing the task drops the session
+    sessions open <id|link>        open one session, or bring its tab to the front. This is what
+                                   claude-sessions://open/<id> links run
 
   How the list is kept (registry: <claude dir>/open-sessions.json):
     - SessionStart hook (hook-start): adds the session (also on --resume and /clear).
@@ -49,7 +53,10 @@ $registry  = Join-Path $claudeDir 'open-sessions.json'
 $closedLog = Join-Path $claudeDir 'closed-sessions.json'
 $autoFile  = Join-Path $claudeDir 'claude-sessions\auto.txt'       # 'on' or 'direct'
 $seenFile  = Join-Path $claudeDir 'claude-sessions\terminals.txt'  # terminals already offered a restore
+$tasksFile = Join-Path $claudeDir 'claude-sessions\tasks.txt'      # folder set with 'sessions tasks'
+$tasksDone = Join-Path $claudeDir 'claude-sessions\tasks-done.txt' # sessions already dropped by a finished task
 $liveDir   = Join-Path $claudeDir 'sessions'
+$uuid = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 $markOpen   = [string][char]0x25CF   # filled circle
 $markClosed = [string][char]0x25CB   # empty circle
 
@@ -245,20 +252,61 @@ function Sync-Registry($items, $live) {
   return @($byId.Values | ForEach-Object { $_ })
 }
 
-function Update-Registry {
-  $live = Get-LiveSessions
-  $items = Invoke-Locked { $x = Sync-Registry (Read-Registry) $live; Save-Registry $x; $x }
-  return @{ items = @($items); live = $live }
+# ---------- tasks in Markdown notes (sessions tasks) ----------
+
+# Session id -> $true if some task that links to it is still open, $false if all are finished.
+# $null when the feature is off or the folder is missing (an unplugged drive finishes nothing).
+function Get-LinkedTasks {
+  if (-not (Test-Path $tasksFile)) { return $null }
+  $dir = ([IO.File]::ReadAllText($tasksFile, [Text.Encoding]::UTF8)).Trim()
+  if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+  $h = @{}
+  $files = Get-ChildItem -LiteralPath $dir -Filter *.md -Recurse -File -ErrorAction SilentlyContinue
+  if (-not $files) { return $h }
+  foreach ($m in $files | Select-String -SimpleMatch 'claude-sessions://open/' -Encoding UTF8) {
+    if ($m.Line -notmatch '^[\s>]*(?:[-*+]|\d+[.)])\s+\[(.)\]') { continue }   # not a task
+    $open = $Matches[1] -notin 'x', 'X', '-'   # '-' = cancelled
+    foreach ($l in [regex]::Matches($m.Line, "claude-sessions://open/($uuid)")) {
+      $id = $l.Groups[1].Value.ToLower()
+      $h[$id] = $open -or [bool]$h[$id]
+    }
+  }
+  return $h
 }
 
-function Show-List($items, $live) {
+# Drop the sessions whose tasks are all finished. Each one is dropped once: if you reopen it
+# later it stays listed, until a new task for it is added and finished. Call inside Invoke-Locked.
+function Remove-Finished($items, $live, $tasks) {
+  if ($null -eq $tasks) { return $items }
+  $old = @(if (Test-Path $tasksDone) { Get-Content $tasksDone })
+  $done = @($old | Where-Object { $tasks.ContainsKey($_) -and -not $tasks[$_] })
+  $keep = foreach ($i in $items) {
+    if ($tasks.ContainsKey($i.id) -and -not $tasks[$i.id] -and $i.id -notin $done -and -not $live.ContainsKey($i.id)) {
+      Add-Closed $i
+      $done += $i.id
+      Write-Host "Task finished, removed from the list: $($i.name)" -ForegroundColor DarkGray
+    } else { $i }
+  }
+  if (($done -join ',') -ne ($old -join ',')) { Set-Content $tasksDone $done }
+  return $keep
+}
+
+function Update-Registry {
+  $live = Get-LiveSessions
+  $tasks = Get-LinkedTasks
+  $items = Invoke-Locked { $x = @(Remove-Finished (Sync-Registry (Read-Registry) $live) $live $tasks); Save-Registry $x; $x }
+  return @{ items = @($items); live = $live; tasks = $tasks }
+}
+
+function Show-List($items, $live, $tasks) {
   if (-not $items.Count) { Write-Host 'No sessions registered.'; return }
   $n = 0
   foreach ($i in $items) {
     $n++
     $mark = if ($live.ContainsKey($i.id)) { $markOpen } else { $markClosed }
     $label = if ($i.name) { $i.name } else { '(unnamed)' }
-    Write-Host ('{0,2}. {1} {2}' -f $n, $mark, $label)
+    $task = if ($tasks -and $tasks[$i.id]) { '  [task]' } else { '' }
+    Write-Host ('{0,2}. {1} {2}{3}' -f $n, $mark, $label, $task)
     Write-Host ('       {0}  {1}' -f $i.cwd, $i.id) -ForegroundColor DarkGray
   }
   Write-Host "`n$markOpen open now   $markClosed closed ('reopen' opens these)" -ForegroundColor DarkGray
@@ -304,6 +352,41 @@ function Open-Tabs($entries) {
   Start-Process $wt -ArgumentList $wtArgs
   $where = if ($NewWindow) { 'a new window' } else { 'this window' }
   Write-Host ('Opening {0} session(s) as new tabs in {1}.' -f $entries.Count, $where)
+}
+
+# Bring the tab of a session to the front. $false unless exactly one tab matches its name.
+function Show-Tab($name) {
+  if (-not $name) { return $false }
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+  $ae = [Windows.Automation.AutomationElement]
+  $isTab = New-Object Windows.Automation.PropertyCondition $ae::ControlTypeProperty, ([Windows.Automation.ControlType]::TabItem)
+  $isWt  = New-Object Windows.Automation.PropertyCondition $ae::ClassNameProperty, 'CASCADIA_HOSTING_WINDOW_CLASS'
+  $title = $name -replace '[";]', "'"
+  $found = @(foreach ($w in $ae::RootElement.FindAll('Children', $isWt)) {
+    foreach ($t in $w.FindAll('Descendants', $isTab)) {
+      # Claude Code puts a status symbol and a space before the title
+      if ($t.Current.Name -eq $title -or $t.Current.Name -match ('^\S{1,2} ' + [regex]::Escape($title) + '$')) { @{ w = $w; t = $t } }
+    }
+  })
+  if ($found.Count -ne 1) { return $false }
+  $found[0].t.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  $n = Add-Type -PassThru -Namespace ClaudeSessions -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);'
+  $h = [IntPtr]$found[0].w.Current.NativeWindowHandle
+  if ($n::IsIconic($h)) { [void]$n::ShowWindow($h, 9) }
+  [void]$n::SetForegroundWindow($h)
+  return $true
+}
+
+# Links run without a console, so messages need a window
+function Show-Message($text) {
+  if ($Target -notlike 'claude-sessions:*') { Write-Host $text; return }
+  Add-Type -AssemblyName System.Windows.Forms
+  [void][Windows.Forms.MessageBox]::Show($text, 'claude-sessions')
+}
+
+function Get-TranscriptCwd($path) {
+  $m = Select-String -Path $path -Pattern '"cwd":"((?:[^"\\]|\\.)*)"' -List -Encoding UTF8
+  if ($m) { return ConvertFrom-JsonString $m.Matches[0].Groups[1].Value }
 }
 
 function Select-Entries($entries) {
@@ -469,16 +552,15 @@ switch ($Command) {
 
   'list' {
     $r = Update-Registry
-    Show-List $r.items $r.live
+    Show-List $r.items $r.live $r.tasks
   }
 
   'add' {
     if ($Target -notmatch '^[0-9a-fA-F-]{36}$') { throw 'Usage: sessions add <session-id> [-Name "Topic"]' }
     $t = Find-Transcript $null $Target
     if (-not $t) { throw "No transcript found for $Target under $claudeDir\projects" }
-    $m = Select-String -Path $t -Pattern '"cwd":"((?:[^"\\]|\\.)*)"' -List -Encoding UTF8
-    if (-not $m) { throw 'The transcript does not record a working directory (cwd).' }
-    $cwd = ConvertFrom-JsonString $m.Matches[0].Groups[1].Value
+    $cwd = Get-TranscriptCwd $t
+    if (-not $cwd) { throw 'The transcript does not record a working directory (cwd).' }
     $label = if ($Name) { $Name } else { Get-TranscriptTitle $t }
     Invoke-Locked {
       $items = @(Read-Registry | Where-Object { $_.id -ne $Target })
@@ -525,5 +607,40 @@ switch ($Command) {
     if ($candidates.Count) { Open-Tabs $candidates }
   }
 
-  default { throw "Unknown command '$Command'. Use: list, add, remove, reopen, auto." }
+  'open' {
+    # The link can come from anywhere: accept a session id and nothing else
+    if ($Target -notmatch "^(?:claude-sessions://open/)?($uuid)/?$") { Show-Message 'Not a valid session link.'; return }
+    $id = $Matches[1].ToLower()
+    $r = Update-Registry
+    $e = $r.items | Where-Object { $_.id -eq $id } | Select-Object -First 1
+    $waiting = $e -and $e.idle -and -not $e.gone -and (Test-TermAlive $e.term)
+    if ($r.live.ContainsKey($id) -or $waiting) {
+      # A pinned name can differ from the title Claude gives its tab
+      $f = Find-Transcript $e.cwd $id
+      if (-not (Show-Tab $e.name) -and -not ($f -and (Show-Tab (Get-TranscriptTitle $f)))) { Show-Message "This session is already open:`n$($e.name)" }
+      return
+    }
+    $t = Find-Transcript $(if ($e) { $e.cwd }) $id
+    if (-not $t) { Show-Message "The conversation is no longer on this PC:`n$id"; return }
+    if (-not $e) { $e = New-Entry $id (Get-TranscriptCwd $t) (Get-TranscriptTitle $t) $false }
+    if (-not $e.cwd -or -not (Test-Path -LiteralPath $e.cwd)) { Show-Message "The folder of this session no longer exists:`n$($e.cwd)"; return }
+    Open-Tabs @($e)
+  }
+
+  'tasks' {
+    if (-not $Target) {
+      Write-Host "Tasks folder: $(if (Test-Path $tasksFile) { [IO.File]::ReadAllText($tasksFile, [Text.Encoding]::UTF8) } else { 'off' })"
+    } elseif ($Target -eq 'off') {
+      Remove-Item $tasksFile, $tasksDone -ErrorAction SilentlyContinue
+      Write-Host 'Tasks folder: off.'
+    } else {
+      if (-not (Test-Path -LiteralPath $Target -PathType Container)) { throw "Folder not found: $Target" }
+      New-Item -ItemType Directory -Path (Split-Path $tasksFile) -Force | Out-Null
+      $dir = (Resolve-Path -LiteralPath $Target).ProviderPath
+      [IO.File]::WriteAllText($tasksFile, $dir, (New-Object Text.UTF8Encoding $false))
+      Write-Host "Tasks folder: $dir"
+    }
+  }
+
+  default { throw "Unknown command '$Command'. Use: list, add, remove, reopen, open, tasks, auto." }
 }

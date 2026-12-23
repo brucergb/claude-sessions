@@ -10,6 +10,8 @@
        already puts 'claude'), and adds that folder to the user PATH if it is missing.
     3. Adds the SessionStart/SessionEnd hooks to <claude dir>\settings.json, keeping every
        other setting and hook. A timestamped backup of settings.json is written first.
+    4. Registers claude-sessions:// links for the current user (HKCU), so that a link in your
+       notes opens a session. -SkipLinks leaves this out.
   Running it again updates the script and leaves exactly one copy of each hook.
 
   Uninstall (-Uninstall): removes the hooks, shims and script. The session list
@@ -30,7 +32,8 @@ param(
   [switch]$Purge,
   [string]$BinDir = (Join-Path $HOME '.local\bin'),
   [string]$Ref = 'main',
-  [switch]$SkipPath
+  [switch]$SkipPath,
+  [switch]$SkipLinks
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +42,7 @@ $claudeDir  = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join
 $installDir = Join-Path $claudeDir 'claude-sessions'
 $scriptPath = Join-Path $installDir 'claude-sessions.ps1'
 $settings   = Join-Path $claudeDir 'settings.json'
+$linkKey    = 'HKCU:\Software\Classes\claude-sessions'
 $marker     = 'claude-sessions.ps1'   # how our hook entries are recognised
 
 # ---------- minimal JSON writer (2-space indent, keeps key order and non-ASCII text) ----------
@@ -182,12 +186,30 @@ function Confirm-Path {
   }
 }
 
+function Register-Links {
+  New-Item "$linkKey\shell\open\command" -Force | Out-Null
+  Set-Item $linkKey 'URL:claude-sessions'
+  Set-ItemProperty $linkKey 'URL Protocol' ''
+  # conhost --headless: '-WindowStyle Hidden' still flashes a window when Windows Terminal is
+  # the default terminal.
+  # With -File, whatever the link contains is only an argument, never code; 'open' then
+  # accepts nothing but a session id.
+  Set-Item "$linkKey\shell\open\command" "`"$env:SystemRoot\System32\conhost.exe`" --headless `"$PSHOME\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" open `"%1`""
+}
+
+function Unregister-Links {
+  $cmd = (Get-Item "$linkKey\shell\open\command" -ErrorAction SilentlyContinue)
+  # only remove the registration that points to this installation
+  if ($cmd -and ([string]$cmd.GetValue('')).Contains($scriptPath)) { Remove-Item $linkKey -Recurse; Write-Host '  claude-sessions:// links unregistered' }
+}
+
 # ---------- main ----------
 
 if ($Uninstall) {
   Write-Host 'Uninstalling claude-sessions...'
   if (Test-Path $settings) { Update-Hooks $false; Write-Host '  hooks removed from settings.json' }
   if (Test-Path $scriptPath) { & powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath auto off }
+  Unregister-Links
   Remove-Shims; Write-Host "  shims removed from $BinDir"
   if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force; Write-Host "  removed $installDir" }
   $reg = Join-Path $claudeDir 'open-sessions.json'
@@ -219,6 +241,14 @@ if (-not $SkipPath) { Confirm-Path }
 
 Update-Hooks $true
 Write-Host "  hooks: SessionStart + SessionEnd in $settings"
+
+if (-not $SkipLinks) { Register-Links; Write-Host '  links: claude-sessions://open/<id>' }
+
+if ($null -eq (Get-Prop (Read-Settings) 'cleanupPeriodDays')) {
+  Write-Host ''
+  Write-Host "Note: Claude Code deletes conversations unused for 30 days, even if they are listed here."
+  Write-Host "To keep them longer, add for example `"cleanupPeriodDays`": 365 to $settings"
+}
 
 Write-Host ''
 Write-Host 'Done. Sessions you open from now on are tracked automatically.'
